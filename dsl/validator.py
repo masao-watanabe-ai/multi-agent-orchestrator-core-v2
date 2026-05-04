@@ -14,9 +14,18 @@ from typing import Any
 # Constants
 # ---------------------------------------------------------------------------
 
-ALLOWED_NODE_TYPES: frozenset[str] = frozenset(
-    {"action", "condition", "decision", "boundary", "human_gate", "parallel"}
-)
+ALLOWED_NODE_TYPES: frozenset[str] = frozenset({
+    # v2 node types
+    "action",
+    "condition",
+    "boundary",
+    "human_gate",
+    "runtime_decision_reference",
+    # v1 legacy — accepted for backward compatibility; prefer runtime_decision_reference
+    "decision",
+    # not yet engine-executable
+    "parallel",
+})
 
 # Keys that may reference another node id
 _TRANSITION_KEYS: tuple[str, ...] = ("next", "true_next", "false_next")

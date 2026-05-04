@@ -1,23 +1,32 @@
 """
 nodes/decision/decision.py
 ---------------------------
-Decision node: writes one or more key/value pairs to the execution context
-and returns the successor node id.
+[DEPRECATED — v1 only]
+
+Use ``runtime_decision_reference`` in v2 flows.
+
+The ``decision`` node type implied the orchestrator was producing a decision.
+It was not — it was recording static values.  In v2 the orchestrator must
+not encode decisions of any kind.  Use ``runtime_decision_reference`` to
+copy values from the Decision Runtime Core's payload into context instead.
+
+This module is retained for backward compatibility.  New flows must not use
+the ``decision`` node type.
 
 Config keys
 -----------
 set : dict[str, Any]
-    Mapping of context keys to their new values.  All entries are merged
-    into the execution context before the node is considered complete.
+    Mapping of context keys to their new static values.  All entries are
+    merged into the execution context before the node is considered complete.
+    Must not encode business logic or decision criteria.
 
-Example DSL::
+Example DSL (legacy)::
 
-    - id: approve
+    - id: record_status
       type: decision
       set:
-        approved: true
-        reason: "manager-override"
-      next: notify
+        status: "pending"
+      next: next_node
 """
 from __future__ import annotations
 

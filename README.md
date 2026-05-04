@@ -1,29 +1,98 @@
-# Multi-Agent Orchestrator Core
+# Multi-Agent Orchestrator Core — v2
 
-A Python library for building deterministic, auditable AI agent workflows. Define
-flows as directed node graphs; the engine executes them synchronously, suspending on
-`action` and `human_gate` nodes until an external event arrives. `ExecutionInstance`
-state can be persisted across process boundaries, and every execution step emits a
-structured `TraceEvent`. v0.1 ships five node types; parallel fan-out and automatic
-retries are planned for later releases.
+**Execution layer for Decision Runtime OS.**
+
+This system executes decisions. It does not produce them.
+
+All decisions originate from an external Decision Runtime Core and arrive as
+`DecisionResult` objects. The orchestrator's sole responsibility is to
+faithfully execute the instructions those results carry, record every step to
+the Ledger, and suspend when human input is required.
 
 ---
 
-## Supported Node Types
+## Architectural Position
 
-| Type | Behaviour | Suspends? |
+```
+Interaction → Signal → Runtime → DecisionResult → Orchestrator → Execution → Ledger
+```
+
+| Stage | Owner | Responsibility |
 |---|---|---|
-| `decision` | Writes key-value pairs into the execution context and advances. | No |
-| `condition` | Evaluates a boolean expression; branches to `true_next` or `false_next`. | No |
-| `boundary` | Same evaluation logic as `condition`; marks a compliance or policy gate. | No |
-| `action` | Dispatches a `Task` to an external worker and suspends the instance (`WAITING`). | Yes |
-| `human_gate` | Suspends the instance pending a human approval decision. | Yes |
+| Interaction | External system | Receives user or system input |
+| Signal | AI layer | Produces a structured signal; no decision logic |
+| Runtime | Decision Runtime Core | Sole decision authority; emits `DecisionResult` |
+| DecisionResult | Runtime output | Carries routing and execution instructions |
+| Orchestrator | This library | Executes the `DecisionResult`; no policy evaluation |
+| Execution | Workers / adapters | Performs the work dispatched by the orchestrator |
+| Ledger | Append-only log | Immutable record of every execution event |
 
-**Not yet executable:** `parallel` passes DSL validation but raises
-`UnsupportedNodeTypeError` at runtime. All other planned node types
-(`timeout`, `retry`, `sequence`, `selector`, `aggregate`, `wait_event`) are
-not yet recognised by the validator or the engine — see
-[Not Yet Implemented](#not-yet-implemented).
+The orchestrator occupies exactly one position in this chain: between
+`DecisionResult` and `Execution`. It must not expand into adjacent positions.
+
+---
+
+## Strict Constraints
+
+**The Orchestrator is NOT a decision-making system.**
+
+The following are explicitly forbidden inside this library:
+
+- Embedding business rules in node definitions or engine logic
+- Evaluating policies, scoring thresholds, or approval criteria
+- Performing autonomous decision logic of any kind
+- Constructing a `DecisionResult` internally
+- Treating trace output as decision authority
+
+If logic that decides *what should happen* appears anywhere in this codebase,
+that logic belongs in the Decision Runtime Core, not here.
+
+---
+
+## Node Semantics — v2
+
+Node types carry execution semantics only. None of them may encode policy,
+evaluate business rules, or produce decisions.
+
+| Type | v2 Role | Suspends? |
+|---|---|---|
+| `runtime_decision_reference` | Writes a `DecisionResult` payload into the execution context and advances. Formerly `decision`. | No |
+| `condition` | Lightweight execution branching only — routes control flow based on context values already set by the runtime. Must not evaluate business rules. | No |
+| `boundary` | Reflects a runtime result at a compliance or policy boundary. Must NOT evaluate logic; the runtime has already decided. | No |
+| `action` | Execution trigger. Dispatches a `Task` to an external worker and suspends the instance (`WAITING`). | Yes |
+| `human_gate` | Execution suspension awaiting human input. The human provides input; the runtime interprets it. | Yes |
+
+### Deprecated
+
+`decision` (v1 type) is deprecated. Use `runtime_decision_reference` for any
+node that writes runtime-sourced data into the execution context.
+
+The name `decision` implied that the orchestrator was producing a decision.
+It was not — it was recording one. The rename makes this explicit.
+
+---
+
+## Runtime Integration
+
+The orchestrator consumes `DecisionResult` objects. It never constructs them.
+
+```python
+from runtime.models import DecisionResult, ExecutionInstance
+from runtime.engine import start_from_decision
+
+# The runtime has already decided. Hand the result to the orchestrator.
+decision_result: DecisionResult = runtime_core.evaluate(signal)
+
+instance: ExecutionInstance = start_from_decision(
+    decision_result=decision_result,
+    context={},
+    dispatcher=dispatcher,
+)
+```
+
+`DecisionResult` is the authoritative instruction set. The orchestrator maps
+it to a flow and begins execution. Any field on `DecisionResult` that the
+orchestrator cannot map to an execution step must be ignored, not interpreted.
 
 ---
 
@@ -32,79 +101,59 @@ not yet recognised by the validator or the engine — see
 ```
 git clone https://github.com/<owner>/multi-agent-orchestrator-core
 cd multi-agent-orchestrator-core
-pip install -e ".[dev]"   # installs pytest
+pip install -e ".[dev]"
 ```
 
-Python 3.9 or later is required. CI-verified on CPython 3.9.
+Python 3.9 or later required.
 
 ---
 
-## Minimal Example
+## DSL
 
-```python
-from dsl.compiler import FlowDefinition, NodeDefinition
-from runtime.engine import start
-from runtime.models import NodeState
-
-flow = FlowDefinition(
-    flow_id="hello",
-    start_node="greet",
-    nodes_by_id={
-        "greet": NodeDefinition(
-            id="greet", type="decision",
-            config={"set": {"message": "hello world"}},
-        ),
-    },
-)
-
-instance = start(flow, context={})
-assert instance.status == NodeState.SUCCEEDED
-print(instance.context["message"])   # hello world
-```
-
----
-
-## DSL Dict Approach
-
-Instead of constructing objects directly, build flows from plain Python dicts and
-compile them:
+Flows are defined as directed node graphs. The DSL validates structure; it
+does not encode logic.
 
 ```python
 from dsl.compiler import compile_dsl
 from dsl.validator import validate
 
 dsl = {
-    "flow_id": "score_flow",
-    "start_node": "evaluate",
+    "flow_id": "approval_flow",
+    "start_node": "record_decision",
     "nodes": [
-        {"id": "evaluate",  "type": "decision",  "next": "grade",
-         "set": {"score": 72}},
-        {"id": "grade",     "type": "boundary",
-         "true_next": "pass_node", "false_next": "fail_node",
-         "expression": "score > 60"},
-        {"id": "pass_node", "type": "decision",  "set": {"result": "PASS"}},
-        {"id": "fail_node", "type": "decision",  "set": {"result": "FAIL"}},
+        {
+            "id": "record_decision",
+            "type": "runtime_decision_reference",
+            "next": "amount_boundary",
+            "set": {"approved": True, "threshold": 1000},
+        },
+        {
+            "id": "amount_boundary",
+            "type": "boundary",
+            "true_next": "manual_review",
+            "false_next": "auto_execute",
+            "expression": "amount > threshold",
+        },
+        {"id": "manual_review", "type": "human_gate"},
+        {"id": "auto_execute",  "type": "action", "worker": "payment_worker"},
     ],
 }
 
-validate(dsl)           # raises DSLValidationError on structural problems
+validate(dsl)
 flow = compile_dsl(dsl)
 ```
 
-`validate` catches duplicate ids, unknown node types, and dangling transition
-references before the flow ever runs.
+`validate` checks structure: duplicate ids, unknown node types, dangling
+transition references. It does not validate business logic — there is none
+to validate here.
 
 ---
 
-## action -> WAITING -> resume
+## action → WAITING → resume
 
-When the engine reaches an `action` node it:
-
-1. Builds a `Task` and calls `dispatcher.dispatch(task)`.
-2. Sets the instance status to `WAITING` and returns immediately.
-
-Your application stores the suspended instance, delivers the task to a worker, then
-calls `resume` once the worker reports a result:
+When the engine reaches an `action` node it dispatches a `Task` to an
+external worker and suspends with status `WAITING`. Execution resumes when
+the worker reports a result.
 
 ```python
 from execution.dispatcher import InMemoryDispatcher
@@ -116,16 +165,13 @@ dispatcher = InMemoryDispatcher()
 instance = start(flow, context={"input": "data"}, dispatcher=dispatcher)
 # instance.status == NodeState.WAITING
 
-# ... worker processes dispatcher.tasks[0] ...
-
 event = TaskCompletedEvent(
     instance_id=instance.instance_id,
-    node_id="my_action",
-    payload={"result": {"score": 0.9}},
+    node_id="auto_execute",
+    payload={"result": {"confirmation_id": "abc123"}},
 )
 instance = resume(flow, instance, event, dispatcher=dispatcher)
 # instance.status == NodeState.SUCCEEDED
-# instance.context["my_action"] == {"score": 0.9}
 ```
 
 A `TaskFailedEvent` halts the instance with `status = FAILED`.
@@ -134,107 +180,64 @@ A `TaskFailedEvent` halts the instance with `status = FAILED`.
 
 ## human_gate
 
-A `human_gate` node suspends the instance and waits for a human decision.
+`human_gate` suspends execution and waits for human input. The human
+provides approval or rejection. The runtime — not this library — is
+responsible for interpreting what that input means for the broader decision.
 
 ```python
 from runtime.resume import HumanApprovedEvent, HumanRejectedEvent
 
-# Approve -- execution continues to node.next
+# Human approves — execution continues to node.next
 event = HumanApprovedEvent(
     instance_id=instance.instance_id,
-    node_id="review_gate",
+    node_id="manual_review",
     approver="alice",
 )
 instance = resume(flow, instance, event)
-# instance.context["review_gate"] == {"approved": True, "approver": "alice"}
 
-# Reject -- instance halted with status = FAILED
+# Human rejects — instance halted with status = FAILED
 event = HumanRejectedEvent(
     instance_id=instance.instance_id,
-    node_id="review_gate",
-    reason="budget exceeded",
+    node_id="manual_review",
+    reason="policy violation",
     approver="alice",
 )
 instance = resume(flow, instance, event)
-# instance.context["review_gate"] == {"approved": False, "reason": "...", "approver": "..."}
 ```
 
 ---
 
 ## boundary
 
-`boundary` evaluates the same boolean expressions as `condition` but carries a distinct
-semantic: it marks a compliance or risk decision point in the flow, not just a routing
-choice. Use `boundary` where an expression determines whether the workflow must escalate
-or proceed under a policy rule.
+`boundary` reflects a routing outcome already determined by the runtime.
+It does not evaluate whether a threshold should exist or what it means for
+the business — that belongs to the Decision Runtime Core.
 
 ```python
+from dsl.compiler import NodeDefinition
+
 NodeDefinition(
-    id="amount_gate",
+    id="amount_boundary",
     type="boundary",
     true_next="manual_review",
-    false_next="auto_approve",
-    config={"expression": "amount > 1000"},
+    false_next="auto_execute",
+    config={"expression": "amount > threshold"},
 )
 ```
 
 Supported expression operators: `>`, `<`, `==`, `!=`.
-The right-hand side may be an integer, float, boolean (`true`/`false`), `null`,
-a quoted string (`"premium"`), or an unquoted string (e.g. `active`).
+The right-hand side may be an integer, float, boolean (`true`/`false`),
+`null`, a quoted string, or a bare identifier resolved from context.
+
+`boundary` must only route. Routing logic embedded here that makes a
+substantive determination — rather than reflecting one already made —
+violates the v2 constraint.
 
 ---
 
-## State Persistence
+## Trace and Ledger
 
-Two store implementations are provided. Both satisfy `StateStoreProtocol`.
-
-```python
-from state.store import InMemoryStateStore, JsonFileStateStore
-
-# in-memory (tests / single-process)
-store = InMemoryStateStore()
-store.save_instance(instance)              # raises ValueError if already saved
-instance = store.load_instance(instance_id)
-store.update_instance(modified_instance)   # raises KeyError if not found
-
-# file-backed (multi-process / restarts)
-store = JsonFileStateStore("/tmp/workflow_state")
-store.save_instance(instance)
-instance = store.load_instance(instance_id)
-store.update_instance(modified_instance)
-```
-
-`JsonFileStateStore` writes one `<instance_id>.json` file per instance.
-Context and output values must be JSON-native types (`str`, `int`, `float`, `bool`,
-`None`, `list`, `dict`).
-
-Typical WAITING -> save -> load -> resume pattern:
-
-```python
-store = InMemoryStateStore()
-
-instance = start(flow, context, dispatcher=dispatcher)
-# instance.status == NodeState.WAITING
-store.save_instance(instance)
-
-# ... process restarts or time passes ...
-
-instance = store.load_instance(instance.instance_id)
-event = TaskCompletedEvent(
-    instance_id=instance.instance_id,
-    node_id="a1",
-    payload={"result": 42},
-)
-result = resume(flow, instance, event, dispatcher=dispatcher)
-store.update_instance(result)
-```
-
----
-
-## Trace
-
-Pass an `emitter` to `start` or `resume` to receive structured trace events at every
-major execution step.
+Trace events are execution records. They are not decision records.
 
 ```python
 from trace.collector import InMemoryTraceCollector
@@ -244,10 +247,18 @@ collector = InMemoryTraceCollector()
 instance = start(flow, context, emitter=collector)
 
 for event in collector.list_events():
-    print(event.event_type, event.node_id, event.payload)
+    record = to_ledger_record(event)
+    ledger.append(record)
 ```
 
-### Event types emitted
+`to_ledger_record` converts any `TraceEvent` to a plain dict suitable for
+append-only storage. The Ledger is write-once: no event may be modified or
+deleted after it is written.
+
+Trace output must not be fed back into decision logic. It is evidence of
+what the orchestrator did, not authority for what it should do next.
+
+### Event types
 
 | Event | Trigger |
 |---|---|
@@ -260,12 +271,12 @@ for event in collector.list_events():
 | `node.succeeded` | A node completed successfully |
 | `node.waiting` | Action / human_gate node suspended |
 | `node.failed` | A node raised or received a failure event |
-| `action.dispatched` | A task was dispatched (payload: `task_id`, `worker`) |
-| `boundary.triggered` | A boundary node evaluated (payload: `next_id`) |
+| `action.dispatched` | Task dispatched (payload: `task_id`, `worker`) |
+| `boundary.triggered` | Boundary node routed (payload: `next_id`) |
 | `human_gate.approved` | `HumanApprovedEvent` processed |
 | `human_gate.rejected` | `HumanRejectedEvent` processed |
 
-`InMemoryTraceCollector` provides filtering helpers:
+Collector helpers:
 
 ```python
 collector.list_events(instance_id)       # all events for one instance
@@ -273,19 +284,48 @@ collector.by_type("boundary.triggered")  # filter by event type
 collector.event_types()                  # ordered list of type strings
 ```
 
-Convert any event to a plain dict for logging or audit trails:
+---
+
+## State Persistence
+
+`ExecutionInstance` state can be persisted across process boundaries.
 
 ```python
-record = to_ledger_record(event)
-# {"instance_id": ..., "node_id": ..., "event_type": ...,
-#  "timestamp": "2025-01-01T00:00:00+00:00", "payload": {...}}
+from state.store import InMemoryStateStore, JsonFileStateStore
+
+store = InMemoryStateStore()          # tests / single-process
+store = JsonFileStateStore("/tmp/execution_state")  # multi-process / restarts
+
+store.save_instance(instance)         # raises ValueError if already saved
+instance = store.load_instance(instance_id)
+store.update_instance(modified)       # raises KeyError if not found
+```
+
+`JsonFileStateStore` writes one `<instance_id>.json` per instance. Context
+and output values must be JSON-native types.
+
+Typical WAITING → save → load → resume cycle:
+
+```python
+instance = start(flow, context, dispatcher=dispatcher)
+# instance.status == NodeState.WAITING
+store.save_instance(instance)
+
+# process restarts or time passes
+
+instance = store.load_instance(instance.instance_id)
+event = TaskCompletedEvent(
+    instance_id=instance.instance_id,
+    node_id="auto_execute",
+    payload={"result": 42},
+)
+result = resume(flow, instance, event, dispatcher=dispatcher)
+store.update_instance(result)
 ```
 
 ---
 
 ## Running Examples
-
-Each example is a standalone script. Run from the **project root**:
 
 ```
 python examples/simple_sync/run.py
@@ -294,14 +334,12 @@ python examples/human_review/run.py
 python examples/boundary_escalation/run.py
 ```
 
-No extra dependencies are required beyond the base install.
-
 | Example | What it shows |
 |---|---|
-| `simple_sync` | Decision + boundary flow completing synchronously with trace output. |
-| `async_action` | Action node dispatches a task; `TaskCompletedEvent` and `TaskFailedEvent` paths. |
-| `human_review` | `human_gate` suspended for review; both approved and rejected paths shown. |
-| `boundary_escalation` | Boundary routes large amounts to human_gate; state persisted with `JsonFileStateStore`. |
+| `simple_sync` | `runtime_decision_reference` + boundary completing synchronously with trace output |
+| `async_action` | Action node dispatches a task; `TaskCompletedEvent` and `TaskFailedEvent` paths |
+| `human_review` | `human_gate` suspended for review; both approved and rejected paths |
+| `boundary_escalation` | Boundary routes to human_gate; state persisted with `JsonFileStateStore` |
 
 ---
 
@@ -309,15 +347,8 @@ No extra dependencies are required beyond the base install.
 
 ```
 pytest
-```
-
-With verbose output:
-
-```
 pytest -v
 ```
-
-The test suite covers:
 
 | File | Coverage |
 |---|---|
@@ -325,8 +356,8 @@ The test suite covers:
 | `tests/test_action.py` | Action node dispatch and Task construction |
 | `tests/test_resume.py` | TaskCompleted / TaskFailed resume paths |
 | `tests/test_human_gate.py` | HumanApproved / HumanRejected paths |
-| `tests/test_boundary.py` | Boundary expression evaluation and routing |
-| `tests/test_state_store.py` | Snapshot serialisation, InMemory/JsonFile stores, WAITING->resume integration |
+| `tests/test_boundary.py` | Boundary routing and expression resolution |
+| `tests/test_state_store.py` | Snapshot serialisation, store implementations, WAITING→resume integration |
 | `tests/test_trace.py` | TraceEvent, emitter, collector, ledger adapter, per-scenario emission |
 
 ---
@@ -340,19 +371,19 @@ multi-agent-orchestrator-core/
 │   ├── validator.py         # structural validation, DSLValidationError
 │   └── parser.py            # raw input normalisation (pre-validation)
 ├── runtime/
-│   ├── models.py            # ExecutionInstance, NodeState, Task, ...
-│   ├── engine.py            # start(), resume(), execution loop
+│   ├── models.py            # ExecutionInstance, NodeState, Task, DecisionResult
+│   ├── engine.py            # start(), resume(), start_from_decision()
 │   ├── resume.py            # TaskCompletedEvent, HumanApprovedEvent, ...
 │   └── decision_contract.py # expression evaluator (>, <, ==, !=)
 ├── nodes/
 │   ├── decision/
-│   │   ├── condition.py     # condition node runner
-│   │   ├── decision.py      # decision node runner
-│   │   ├── boundary.py      # boundary node runner
-│   │   └── human_gate.py    # human_gate node runner (no-op; engine owns state)
+│   │   ├── condition.py       # condition node runner
+│   │   ├── decision.py        # runtime_decision_reference node runner
+│   │   ├── boundary.py        # boundary node runner (routing only)
+│   │   └── human_gate.py      # human_gate runner (no-op; engine owns state)
 │   ├── action/
-│   │   └── action.py        # action node runner -> Task
-│   └── control/             # placeholder stubs — not yet implemented
+│   │   └── action.py          # action node runner -> Task
+│   └── control/               # placeholder stubs — not yet implemented
 ├── execution/
 │   ├── dispatcher.py        # DispatcherProtocol, InMemoryDispatcher
 │   ├── worker_interface.py  # WorkerInterface ABC
@@ -369,7 +400,7 @@ multi-agent-orchestrator-core/
 │   ├── emitter.py           # TraceEmitterProtocol, TraceEmitter
 │   ├── collector.py         # InMemoryTraceCollector
 │   └── ledger_adapter.py    # to_ledger_record()
-├── docs/                    # design specifications
+├── docs/
 ├── examples/
 │   ├── simple_sync/run.py
 │   ├── async_action/run.py
@@ -380,25 +411,57 @@ multi-agent-orchestrator-core/
 
 ---
 
+## Migration: v1 → v2
+
+### What changed
+
+| Dimension | v1 | v2 |
+|---|---|---|
+| System role | Workflow engine with embedded decision logic | Execution engine driven by runtime decisions |
+| Decision authority | Distributed across node types and expressions | Exclusive to Decision Runtime Core |
+| `decision` node | Produced and labelled decisions | Deprecated; replaced by `runtime_decision_reference` |
+| `boundary` node | Evaluated compliance logic | Reflects runtime result at a policy boundary; no evaluation |
+| `condition` node | General-purpose boolean routing | Restricted to lightweight execution branching only |
+| Trace events | Emitted as workflow audit records | Emitted as execution records; not decision authority |
+
+### Migration steps
+
+1. Rename all `decision` nodes to `runtime_decision_reference` in DSL
+   definitions.
+2. Audit `boundary` node expressions. Any expression that encodes a business
+   rule (not a runtime-sourced context value) must be moved to the Decision
+   Runtime Core.
+3. Audit `condition` node expressions for the same.
+4. Replace any internal decision construction with calls to the Decision
+   Runtime Core, receiving a `DecisionResult`.
+5. Verify that trace consumers treat `TraceEvent` output as an audit log
+   only — not as input to further decision logic.
+
+### What does not change
+
+- DSL structure and compilation
+- Engine execution model (start / resume / WAITING)
+- State persistence interfaces
+- Trace event schema and Ledger adapter
+- Worker dispatch protocol
+
+---
+
 ## Not Yet Implemented
 
 ### Passes validation, fails at runtime
 
-`parallel` is listed in the DSL validator's allow-list. A flow containing it
-passes `validate()` and `compile_dsl()`, but the engine raises
-`UnsupportedNodeTypeError` when execution reaches the node.
+`parallel` passes `validate()` and `compile_dsl()` but raises
+`UnsupportedNodeTypeError` when the engine reaches the node.
 
-### Not yet in the validator or engine
+### Not in validator or engine
 
-The following types exist as empty placeholder files under `nodes/control/`
-but are not recognised by the validator and cannot be used in flows:
-
-| Type | Planned behaviour |
+| Type | Planned execution behaviour |
 |---|---|
-| `parallel` (engine) | Fan-out execution across multiple branches simultaneously |
-| `timeout` | Automatic failure after a wall-clock deadline |
-| `retry` | Automatic re-dispatch of failed action nodes |
+| `parallel` (engine) | Fan-out execution across multiple branches |
+| `timeout` | Halt after a wall-clock deadline |
+| `retry` | Re-dispatch failed action nodes |
 | `sequence` | Execute a fixed ordered list of child nodes |
 | `selector` | Execute child nodes until one succeeds |
 | `aggregate` | Collect results from parallel branches |
-| `wait_event` | Suspend until an arbitrary named event arrives |
+| `wait_event` | Suspend until a named event arrives |

@@ -32,10 +32,25 @@ class TraceEvent:
         UTC datetime when the event was created.
     payload:
         Arbitrary metadata specific to the event type.
+    decision_id:
+        Set when the event originates from a v2 execution authorized by the
+        Decision Runtime Core.  ``None`` for legacy (v1) flows.
+    trace_id:
+        Correlation id from the originating ``DecisionResult``.  ``None`` for
+        legacy flows.
+    runtime_authorized:
+        ``True`` when this event was emitted inside a ``start_from_decision()``
+        execution.  Trace consumers must not treat this as decision authority.
+    selected_flow_id:
+        The ``flow_id`` authorized by the runtime.  ``None`` for legacy flows.
     """
 
-    instance_id: str
-    node_id: str | None
-    event_type: str
-    timestamp: datetime
-    payload: dict[str, Any] = field(default_factory=dict)
+    instance_id:        str
+    node_id:            str | None
+    event_type:         str
+    timestamp:          datetime
+    payload:            dict[str, Any] = field(default_factory=dict)
+    decision_id:        str | None     = None
+    trace_id:           str | None     = None
+    runtime_authorized: bool           = False
+    selected_flow_id:   str | None     = None

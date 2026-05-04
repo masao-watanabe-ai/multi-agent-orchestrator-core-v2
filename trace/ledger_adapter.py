@@ -38,10 +38,20 @@ def to_ledger_record(event: TraceEvent) -> dict[str, Any]:
         ``payload``
             Shallow copy of the event's metadata dict.
     """
-    return {
+    record: dict[str, Any] = {
         "instance_id": event.instance_id,
         "node_id":     event.node_id,
         "event_type":  event.event_type,
         "timestamp":   event.timestamp.isoformat(),
         "payload":     dict(event.payload),
     }
+    # Runtime correlation fields — present only on v2 (start_from_decision) events
+    if event.decision_id is not None:
+        record["decision_id"] = event.decision_id
+    if event.trace_id is not None:
+        record["trace_id"] = event.trace_id
+    if event.runtime_authorized:
+        record["runtime_authorized"] = True
+    if event.selected_flow_id is not None:
+        record["selected_flow_id"] = event.selected_flow_id
+    return record
